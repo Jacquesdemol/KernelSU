@@ -61,6 +61,14 @@ static int ksu_site_count;
 static DEFINE_MUTEX(ksu_site_lock);
 static void *ksu_stub_page;
 static int ksu_stub_next;
+static void **ksu_pending_stub_out;
+
+void ksu_rkp_set_pending_stub_out(void **out_stub)
+{
+    mutex_lock(&ksu_site_lock);
+    ksu_pending_stub_out = out_stub;
+    mutex_unlock(&ksu_site_lock);
+}
 
 static u32 ksu_encode_b(void *from, void *to)
 {
@@ -113,7 +121,7 @@ static struct ksu_branch_site *ksu_find_site(void *fn)
     return NULL;
 }
 
-int ksu_rkp_branch_patch(void *dst, void *src)
+int ksu_rkp_branch_patch_with_stub(void *dst, void *src, void **out_stub)
 {
     void *current_fn, *new_fn;
     struct ksu_branch_site *site;
@@ -125,6 +133,10 @@ int ksu_rkp_branch_patch(void *dst, void *src)
     new_fn = *(void **)src;
 
     mutex_lock(&ksu_site_lock);
+    if (!out_stub && ksu_pending_stub_out) {
+        out_stub = ksu_pending_stub_out;
+        ksu_pending_stub_out = NULL;
+    }
 
     site = ksu_find_site(current_fn);
     if (site) {
@@ -256,6 +268,13 @@ int ksu_rkp_branch_patch(void *dst, void *src)
         ksu_rkp_flush_icache((unsigned long)stub, (unsigned long)stub + KSU_STUB_SIZE);
     }
 
+    /* Publish stub pointer before patching the live function so any CPU
+     * entering the replacement handler immediately sees a valid callthru. */
+    if (out_stub) {
+        WRITE_ONCE(*out_stub, (u8 *)stub + 4);
+        smp_wmb();
+    }
+
     /* Commit fn+0 (BTI C, replacing PAC sign) and fn+preamble_skip (B new_fn)
      * in a single stop_machine so no CPU ever sees a partial state. */
     if (insn_at_fn0) {
@@ -283,6 +302,11 @@ int ksu_rkp_branch_patch(void *dst, void *src)
 
     mutex_unlock(&ksu_site_lock);
     return 0;
+}
+
+int ksu_rkp_branch_patch(void *dst, void *src)
+{
+    return ksu_rkp_branch_patch_with_stub(dst, src, NULL);
 }
 
 void ksu_rkp_branch_exit(void)
@@ -324,6 +348,13 @@ void rkp_jb_exit(void)
 int ksu_rkp_branch_patch(void *dst, void *src)
 {
     return -ENOSYS;
+}
+int ksu_rkp_branch_patch_with_stub(void *dst, void *src, void **out_stub)
+{
+    return -ENOSYS;
+}
+void ksu_rkp_set_pending_stub_out(void **out_stub)
+{
 }
 void *ksu_rkp_get_stub(void *fn)
 {
