@@ -380,6 +380,10 @@ static sel_open_handle_status_fn orig_sel_open_handle_status, *sel_open_handle_s
 static sel_open_handle_status_fn callthru_sel_open_handle_status;
 static int __nocfi my_sel_open_handle_status(struct inode *inode, struct file *filp)
 {
+    int ret = READ_ONCE(callthru_sel_open_handle_status)(inode, filp);
+    if (ret)
+        return ret;
+
     if (likely(current_uid().val >= 10000 && ksu_selinux_hide_enabled)) {
         void *data;
         mutex_lock(&selinux_state.status_lock);
@@ -391,11 +395,10 @@ static int __nocfi my_sel_open_handle_status(struct inode *inode, struct file *f
         }
     }
 
-    int ret = callthru_sel_open_handle_status(inode, filp);
-    if (static_branch_unlikely(&fake_status_initialize_key) && !ret && !fake_status) {
+    if (static_branch_unlikely(&fake_status_initialize_key) && !fake_status) {
         initialize_fake_status();
     }
-    return ret;
+    return 0;
 }
 
 static void hook_selinux_status_open();
