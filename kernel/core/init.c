@@ -13,6 +13,7 @@
 #include "klog.h" // IWYU pragma: keep
 #include "manager/manager_observer.h"
 #include "manager/throne_tracker.h"
+#include "hook/syscall_event_bridge.h"
 #include "hook/syscall_hook_manager.h"
 #include "hook/lsm_hook.h"
 #include "runtime/ksud.h"
@@ -26,6 +27,7 @@
 #include "feature/adb_root.h"
 #include "feature/selinux_hide.h"
 #include "feature/module_blacklist.h"
+#include "feature/shell_su_adb_only.h"
 #include "infra/symbol_resolver.h"
 #include "compat/jailbreak.h"
 
@@ -146,6 +148,7 @@ int __init kernelsu_init(void)
     ksu_adb_root_init();
     ksu_lsm_hook_init();
     ksu_selinux_hide_init();
+    ksu_shell_su_adb_only_init();
 
     ksu_supercalls_init();
     ksu_app_profile_init();
@@ -165,6 +168,7 @@ int __init kernelsu_init(void)
         ksu_allowlist_init();
         ksu_load_allow_list();
 
+        ksu_stop_ksud_execve_hook();
         ksu_syscall_hook_manager_init();
 
         ksu_throne_tracker_init();
@@ -221,6 +225,7 @@ void __exit kernelsu_exit(void)
 
     ksu_allowlist_exit();
 
+    ksu_shell_su_adb_only_exit();
     ksu_selinux_hide_exit();
     ksu_lsm_hook_exit();
     ksu_adb_root_exit();
@@ -228,8 +233,8 @@ void __exit kernelsu_exit(void)
     ksu_feature_exit();
     ksu_module_blacklist_exit();
 
-    exit_jailbreak();
     ksu_put_cred(ksu_cred);
+    exit_jailbreak();
 }
 
 #if NEED_OWN_STACKPROTECTOR

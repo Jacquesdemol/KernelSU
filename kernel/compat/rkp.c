@@ -20,9 +20,11 @@ void rkp_jb_init(void)
 
 #include <linux/moduleloader.h>
 #include <linux/mutex.h>
+#include <linux/rcupdate.h>
 #include <linux/version.h>
 #include <linux/vmalloc.h>
 #include <linux/set_memory.h>
+#include <asm/cacheflush.h>
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)
 #include <linux/execmem.h>
 #define ksu_exec_alloc(sz) execmem_alloc(EXECMEM_MODULE_TEXT, (sz))
@@ -30,6 +32,11 @@ void rkp_jb_init(void)
 #else
 #define ksu_exec_alloc(sz) module_alloc(sz)
 #define ksu_exec_free(p) vfree(p)
+#endif
+#if KSU_NEW_DCACHE_FLUSH
+#define ksu_rkp_flush_icache(start, end) caches_clean_inval_pou((start), (end))
+#else
+#define ksu_rkp_flush_icache(start, end) __flush_icache_range((start), (end))
 #endif
 #include "hook/patch_memory.h"
 
@@ -55,6 +62,14 @@ static int ksu_site_count;
 static DEFINE_MUTEX(ksu_site_lock);
 static void *ksu_stub_page;
 static int ksu_stub_next;
+static void **ksu_pending_stub_out;
+
+void ksu_rkp_set_pending_stub_out(void **out_stub)
+{
+    mutex_lock(&ksu_site_lock);
+    ksu_pending_stub_out = out_stub;
+    mutex_unlock(&ksu_site_lock);
+}
 
 static u32 ksu_encode_b(void *from, void *to)
 {
@@ -107,38 +122,40 @@ static struct ksu_branch_site *ksu_find_site(void *fn)
     return NULL;
 }
 
-int ksu_rkp_branch_patch(void *dst, void *src)
+int ksu_rkp_branch_patch_with_stub(void *dst, void *src, void **out_stub)
 {
     void *current_fn, *new_fn;
     struct ksu_branch_site *site;
     u32 insn_at_patch, branch_b;
     int ret, stub_idx;
     void *stub;
+    void *prev_stub = NULL;
 
     current_fn = *(void **)dst;
     new_fn = *(void **)src;
 
     mutex_lock(&ksu_site_lock);
+    if (!out_stub && ksu_pending_stub_out) {
+        out_stub = ksu_pending_stub_out;
+        ksu_pending_stub_out = NULL;
+    }
 
     site = ksu_find_site(current_fn);
     if (site) {
-        /* Restore branch site: displaced instruction first, then fn+0 if replaced. */
+        /* Restore branch site atomically so no CPU sees BTI C without PAC sign. */
         void *restore_addr = (u8 *)current_fn + site->preamble_skip * 4;
         insn_at_patch = site->insn_at_patch;
-        ret = aarch64_insn_patch_text(&restore_addr, &insn_at_patch, 1);
+        if (site->insn_at_fn0) {
+            void *addrs[2] = { current_fn, restore_addr };
+            u32 insns[2] = { site->insn_at_fn0, insn_at_patch };
+            ret = aarch64_insn_patch_text(addrs, insns, 2);
+        } else {
+            ret = aarch64_insn_patch_text(&restore_addr, &insn_at_patch, 1);
+        }
         if (ret) {
             mutex_unlock(&ksu_site_lock);
             pr_err("ksu: branch site restore failed at %pS: %d\n", current_fn, ret);
             return ret;
-        }
-        if (site->insn_at_fn0) {
-            u32 insn_fn0 = site->insn_at_fn0;
-            ret = aarch64_insn_patch_text(&current_fn, &insn_fn0, 1);
-            if (ret) {
-                mutex_unlock(&ksu_site_lock);
-                pr_err("ksu: branch site fn+0 restore failed at %pS: %d\n", current_fn, ret);
-                return ret;
-            }
         }
         *site = ksu_sites[--ksu_site_count];
         pr_info("ksu: branch site removed at %pS\n", current_fn);
@@ -230,11 +247,36 @@ int ksu_rkp_branch_patch(void *dst, void *src)
     /* Stub page is RO+X; write each word via fixmap (same path as kprobes).
      * KCFI hash is copied from current_fn-4 so indirect callers pass the check.
      * Stub is not yet reachable, so these writes don't need to be atomic with
-     * the live-function patch below. */
-    aarch64_insn_write((u8 *)stub + 0, *(u32 *)((u8 *)current_fn - 4));
-    aarch64_insn_write((u8 *)stub + 4, stub_landing_pad);
-    aarch64_insn_write((u8 *)stub + 8, insn_at_patch);
-    aarch64_insn_write((u8 *)stub + 12, b_resume);
+     * the live-function patch below, but we must flush I-cache because multiple
+     * 16-byte stubs share a 64-byte cache line. */
+    {
+        u32 stub_insns[4] = {
+            *(u32 *)((u8 *)current_fn - 4),
+            stub_landing_pad,
+            insn_at_patch,
+            b_resume,
+        };
+        int i;
+
+        for (i = 0; i < 4; i++) {
+            ret = aarch64_insn_write((u8 *)stub + i * 4, stub_insns[i]);
+            if (ret) {
+                ksu_stub_next--;
+                mutex_unlock(&ksu_site_lock);
+                pr_err("ksu: stub write failed at %pS+%d: %d\n", stub, i * 4, ret);
+                return ret;
+            }
+        }
+        ksu_rkp_flush_icache((unsigned long)stub, (unsigned long)stub + KSU_STUB_SIZE);
+    }
+
+    /* Publish stub pointer before patching the live function so any CPU
+     * entering the replacement handler immediately sees a valid callthru. */
+    if (out_stub) {
+        prev_stub = READ_ONCE(*out_stub);
+        WRITE_ONCE(*out_stub, (u8 *)stub + 4);
+        smp_wmb();
+    }
 
     /* Commit fn+0 (BTI C, replacing PAC sign) and fn+preamble_skip (B new_fn)
      * in a single stop_machine so no CPU ever sees a partial state. */
@@ -247,6 +289,8 @@ int ksu_rkp_branch_patch(void *dst, void *src)
         ret = aarch64_insn_patch_text(&patch_addr, &branch_b, 1);
     }
     if (ret) {
+        if (out_stub)
+            WRITE_ONCE(*out_stub, prev_stub);
         ksu_stub_next--;
         mutex_unlock(&ksu_site_lock);
         return ret;
@@ -265,14 +309,42 @@ int ksu_rkp_branch_patch(void *dst, void *src)
     return 0;
 }
 
+int ksu_rkp_branch_patch(void *dst, void *src)
+{
+    return ksu_rkp_branch_patch_with_stub(dst, src, NULL);
+}
+
 void ksu_rkp_branch_exit(void)
 {
+    int i, ret;
+
+    mutex_lock(&ksu_site_lock);
+    for (i = ksu_site_count - 1; i >= 0; i--) {
+        struct ksu_branch_site *site = &ksu_sites[i];
+        void *restore_addr = (u8 *)site->fn_addr + site->preamble_skip * 4;
+        u32 insn_at_patch = site->insn_at_patch;
+
+        if (site->insn_at_fn0) {
+            void *addrs[2] = { site->fn_addr, restore_addr };
+            u32 insns[2] = { site->insn_at_fn0, insn_at_patch };
+            ret = aarch64_insn_patch_text(addrs, insns, 2);
+        } else {
+            ret = aarch64_insn_patch_text(&restore_addr, &insn_at_patch, 1);
+        }
+        if (ret)
+            pr_err("ksu: branch exit restore failed at %pS: %d\n", site->fn_addr, ret);
+    }
+    ksu_site_count = 0;
+    ksu_pending_stub_out = NULL;
+
     if (ksu_stub_page) {
+        synchronize_rcu();
         set_memory_nx((unsigned long)ksu_stub_page, 1);
         ksu_exec_free(ksu_stub_page);
         ksu_stub_page = NULL;
         ksu_stub_next = 0;
     }
+    mutex_unlock(&ksu_site_lock);
 }
 
 void *ksu_rkp_get_stub(void *fn)
@@ -304,6 +376,13 @@ void rkp_jb_exit(void)
 int ksu_rkp_branch_patch(void *dst, void *src)
 {
     return -ENOSYS;
+}
+int ksu_rkp_branch_patch_with_stub(void *dst, void *src, void **out_stub)
+{
+    return -ENOSYS;
+}
+void ksu_rkp_set_pending_stub_out(void **out_stub)
+{
 }
 void *ksu_rkp_get_stub(void *fn)
 {
