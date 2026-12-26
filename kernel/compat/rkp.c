@@ -20,6 +20,7 @@ void rkp_jb_init(void)
 
 #include <linux/moduleloader.h>
 #include <linux/mutex.h>
+#include <linux/rcupdate.h>
 #include <linux/version.h>
 #include <linux/vmalloc.h>
 #include <linux/set_memory.h>
@@ -311,12 +312,35 @@ int ksu_rkp_branch_patch(void *dst, void *src)
 
 void ksu_rkp_branch_exit(void)
 {
+    int i, ret;
+
+    mutex_lock(&ksu_site_lock);
+    for (i = ksu_site_count - 1; i >= 0; i--) {
+        struct ksu_branch_site *site = &ksu_sites[i];
+        void *restore_addr = (u8 *)site->fn_addr + site->preamble_skip * 4;
+        u32 insn_at_patch = site->insn_at_patch;
+
+        if (site->insn_at_fn0) {
+            void *addrs[2] = { site->fn_addr, restore_addr };
+            u32 insns[2] = { site->insn_at_fn0, insn_at_patch };
+            ret = aarch64_insn_patch_text(addrs, insns, 2);
+        } else {
+            ret = aarch64_insn_patch_text(&restore_addr, &insn_at_patch, 1);
+        }
+        if (ret)
+            pr_err("ksu: branch exit restore failed at %pS: %d\n", site->fn_addr, ret);
+    }
+    ksu_site_count = 0;
+    ksu_pending_stub_out = NULL;
+
     if (ksu_stub_page) {
+        synchronize_rcu();
         set_memory_nx((unsigned long)ksu_stub_page, 1);
         ksu_exec_free(ksu_stub_page);
         ksu_stub_page = NULL;
         ksu_stub_next = 0;
     }
+    mutex_unlock(&ksu_site_lock);
 }
 
 void *ksu_rkp_get_stub(void *fn)

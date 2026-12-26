@@ -7,6 +7,7 @@ void kdp_jb_exit(void);
 void rkp_jb_init(void);
 void rkp_jb_exit(void);
 void defex_jb_init(void);
+void defex_jb_exit(void);
 
 int init_jailbreak(void)
 {
@@ -18,6 +19,7 @@ int init_jailbreak(void)
 
 void exit_jailbreak(void)
 {
+    defex_jb_exit();
     kdp_jb_exit();
     rkp_jb_exit();
 }

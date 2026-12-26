@@ -18,7 +18,18 @@ void defex_jb_init(void)
 
     if (ksu_rkp_branch_patch(&defex_enforce_fn, &new_fn)) {
         pr_warn("KSU: DEFEX patch failed\n");
+        defex_enforce_fn = NULL;
         return;
     }
     pr_info("KSU: Samsung DEFEX detected\n");
+}
+
+void defex_jb_exit(void)
+{
+    if (!defex_enforce_fn)
+        return;
+
+    if (ksu_rkp_branch_patch(&defex_enforce_fn, &defex_enforce_fn))
+        pr_warn("KSU: DEFEX restore failed\n");
+    defex_enforce_fn = NULL;
 }
