@@ -99,7 +99,7 @@ static ssize_t __nocfi my_write_context(struct file *file, char *buf, size_t siz
 {
     // apply to all app uids
     if (likely(current_uid().val < 10000)) {
-        return callthru_context_write(file, buf, size);
+        return READ_ONCE(callthru_context_write)(file, buf, size);
     }
     char *canon = NULL;
     u32 sid, len;
@@ -137,7 +137,7 @@ static ssize_t __nocfi my_write_access(struct file *file, char *buf, size_t size
 {
     // apply to all app uids
     if (likely(current_uid().val < 10000)) {
-        return callthru_access_write(file, buf, size);
+        return READ_ONCE(callthru_access_write)(file, buf, size);
     }
     char *scon = NULL, *tcon = NULL;
     u32 ssid, tsid, sconlen, tconlen;
