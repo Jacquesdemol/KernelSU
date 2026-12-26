@@ -129,6 +129,7 @@ int ksu_rkp_branch_patch_with_stub(void *dst, void *src, void **out_stub)
     u32 insn_at_patch, branch_b;
     int ret, stub_idx;
     void *stub;
+    void *prev_stub = NULL;
 
     current_fn = *(void **)dst;
     new_fn = *(void **)src;
@@ -271,7 +272,6 @@ int ksu_rkp_branch_patch_with_stub(void *dst, void *src, void **out_stub)
 
     /* Publish stub pointer before patching the live function so any CPU
      * entering the replacement handler immediately sees a valid callthru. */
-    void *prev_stub = NULL;
     if (out_stub) {
         prev_stub = READ_ONCE(*out_stub);
         WRITE_ONCE(*out_stub, (u8 *)stub + 4);
