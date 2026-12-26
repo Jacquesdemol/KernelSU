@@ -36,6 +36,17 @@ on:
       - 'Cargo.lock'
       - 'Cargo.toml'
   workflow_call:
+    inputs:
+      expected_size:
+        description: 'Expected manager certificate size in hex (e.g. 0x030c)'
+        required: false
+        type: string
+        default: ''
+      expected_hash:
+        description: 'Expected manager certificate SHA256 hash'
+        required: false
+        type: string
+        default: ''
 
 jobs:
   generate-key:
@@ -97,8 +108,8 @@ jobs:
     needs: generate-key
     uses: ./.github/workflows/build-lkm.yml
     with:
-      expected_size: ${{ needs.generate-key.outputs.expected_size || '' }}
-      expected_hash: ${{ needs.generate-key.outputs.expected_hash || '' }}
+      expected_size: ${{ inputs.expected_size || needs.generate-key.outputs.expected_size || '' }}
+      expected_hash: ${{ inputs.expected_hash || needs.generate-key.outputs.expected_hash || '' }}
     secrets: inherit
 
   build-ksuinit:

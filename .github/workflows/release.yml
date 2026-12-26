@@ -6,8 +6,49 @@ on:
   workflow_dispatch:
 
 jobs:
+  extract-key:
+    runs-on: ubuntu-latest
+    outputs:
+      expected_size: ${{ steps.extract.outputs.expected_size }}
+      expected_hash: ${{ steps.extract.outputs.expected_hash }}
+    steps:
+      - name: Extract certificate hash and size from keystore secret
+        id: extract
+        env:
+          PROD_KEYSTORE: ${{ secrets.KEYSTORE }}
+          PROD_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          PROD_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          if [ -z "$PROD_KEYSTORE" ] || [ -z "$PROD_KEYSTORE_PASSWORD" ] || [ -z "$PROD_KEY_ALIAS" ]; then
+            echo "Keystore secrets not fully configured; falling back to kernel/Kbuild defaults"
+            echo "expected_size=" >> "$GITHUB_OUTPUT"
+            echo "expected_hash=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "$PROD_KEYSTORE" | base64 -d > release-key.jks
+          keytool -exportcert \
+            -alias "$PROD_KEY_ALIAS" \
+            -keystore release-key.jks \
+            -storepass "$PROD_KEYSTORE_PASSWORD" \
+            -file release-cert.der
+
+          SIZE_DEC=$(stat -c%s release-cert.der)
+          SIZE_HEX=$(printf '0x%04x' "$SIZE_DEC")
+          HASH=$(sha256sum release-cert.der | awk '{print $1}')
+
+          echo "expected_size=$SIZE_HEX" >> "$GITHUB_OUTPUT"
+          echo "expected_hash=$HASH" >> "$GITHUB_OUTPUT"
+          echo "Certificate size: $SIZE_HEX ($SIZE_DEC bytes)"
+          echo "Certificate hash: $HASH"
+          rm -f release-key.jks release-cert.der
+
   build-manager:
+    needs: extract-key
     uses: ./.github/workflows/build-manager.yml
+    with:
+      expected_size: ${{ needs.extract-key.outputs.expected_size }}
+      expected_hash: ${{ needs.extract-key.outputs.expected_hash }}
     secrets: inherit
   release:
     needs:
