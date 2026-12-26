@@ -271,7 +271,9 @@ int ksu_rkp_branch_patch_with_stub(void *dst, void *src, void **out_stub)
 
     /* Publish stub pointer before patching the live function so any CPU
      * entering the replacement handler immediately sees a valid callthru. */
+    void *prev_stub = NULL;
     if (out_stub) {
+        prev_stub = READ_ONCE(*out_stub);
         WRITE_ONCE(*out_stub, (u8 *)stub + 4);
         smp_wmb();
     }
@@ -287,6 +289,8 @@ int ksu_rkp_branch_patch_with_stub(void *dst, void *src, void **out_stub)
         ret = aarch64_insn_patch_text(&patch_addr, &branch_b, 1);
     }
     if (ret) {
+        if (out_stub)
+            WRITE_ONCE(*out_stub, prev_stub);
         ksu_stub_next--;
         mutex_unlock(&ksu_site_lock);
         return ret;
